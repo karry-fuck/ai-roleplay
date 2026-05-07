@@ -1,0 +1,13 @@
+factions:
+  冷月宗:
+    type: organization
+power_system:
+  enabled: true
+  levels:
+  - '5'
+  - '8'
+  - '14'
+world_description: 成王败寇，仙人厉害，妖人也厉害，凡人的生命如草芥
+world_name: 修仙世界
+world_type: 修仙世界
+world_type_key: xiuxian

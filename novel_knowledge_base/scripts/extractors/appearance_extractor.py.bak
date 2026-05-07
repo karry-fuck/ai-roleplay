@@ -1,0 +1,91 @@
+"""
+外观描述提取器
+从小说中提取女性角色的外貌描写句子，并打上气质和年龄标签
+对应 02_appearance_and_clothing/appearance_describe
+这是一个"好词好句"素材库，不是角色档案
+"""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from extractors.base import BaseExtractor
+
+
+class AppearanceExtractor(BaseExtractor):
+    """外观描述提取器 - 提取外貌描写的好词好句"""
+
+    EXTRACTOR_NAME = "外观描述提取器"
+    OUTPUT_SUBDIR = "02_外貌与服装/外貌描写"
+
+    SYSTEM_PROMPT = """
+你是小说角色外观描述提取器。
+任务：从小说文本中提取所有描写女性外貌、身材、服装、饰品的句子或段落，并打上标签。
+
+关注的内容：
+- 面部描写：眼睛、眉毛、鼻子、嘴唇、皮肤等
+- 身材描写：脸部，胸部、腰部、臀部、腿部、身材曲线等
+- 服装饰品：衣服、首饰、鞋子、妆容，等（这些也是整体外观的一部分）
+- 上半身，贴身层，下半身的描写
+
+忽略：
+- 所有男性角色的描写
+- 纯粹的动作、行为描写（如"她走过来"、"她坐下"等）
+
+输出 JSON 严格遵循以下结构：
+{
+  "descriptions": [
+    {
+      "character": "角色名或"她"",
+      "text": "描写外貌、身材、服装、饰品的原文句子或段落"
+    }
+  ]
+}
+
+注意事项：
+- 提取完整的句子或段落，不要截断
+- 如果是同一角色的连续外貌描写，合并为一条
+"""
+
+    def get_empty_data_structure(self):
+        return {"descriptions": []}
+
+    def merge_results(self, results: list) -> dict:
+        """合并所有chunk的结果"""
+        all_descriptions = []
+        for result in results:
+            if "descriptions" in result:
+                all_descriptions.extend(result["descriptions"])
+
+        # 按角色分组
+        merged = {}
+        for desc in all_descriptions:
+            char = desc.get("character", "她")
+            if char not in merged:
+                merged[char] = []
+
+            # 检查是否已有相似的描述（去重）
+            text = desc.get("text", "")
+            is_duplicate = False
+            for existing in merged[char]:
+                if text in existing.get("text", "") or existing.get("text", "") in text:
+                    # 如果新描述更长，替换它
+                    if len(text) > len(existing.get("text", "")):
+                        merged[char].remove(existing)
+                        merged[char].append(desc)
+                    is_duplicate = True
+                    break
+
+            if not is_duplicate:
+                merged[char].append(desc)
+
+        # 转换为最终格式
+        final_descriptions = []
+        for char, descs in merged.items():
+            final_descriptions.extend(descs)
+
+        return {"descriptions": final_descriptions}
+
+
+if __name__ == "__main__":
+    extractor = AppearanceExtractor()
+    extractor.run()

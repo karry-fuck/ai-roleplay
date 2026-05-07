@@ -1,0 +1,60 @@
+# 多模型配置文件
+# 为不同模式配置专用模型
+
+# Ollama服务地址
+base_url: http://localhost:11434
+
+# 模型配置
+models:
+  # 角色扮演模式专用模型（对话能力强、角色性格鲜明）
+  roleplay:
+    model_name: rolandroland/llama3.1-uncensored:latest
+    temperature: 0.98
+    max_tokens: 2000
+    top_p: 0.98
+    top_k: 50
+    repeat_penalty: 1.0
+
+  # 剧情推理模式专用模型（逻辑推理强、长文本理解好）
+  story:
+    model_name: goekdenizguelmez/JOSIEFIED-Qwen2.5:latest
+    temperature: 0.95
+    max_tokens: 3000
+    top_p: 0.95
+    top_k: 50
+    repeat_penalty: 1.0
+
+  # 剧情戏剧化专用模型（文采飞扬）
+  dramatizer:
+    model_name: goekdenizguelmez/JOSIEFIED-Qwen2.5:latest
+    temperature: 0.98
+    max_tokens: 2500
+    top_p: 0.98
+    top_k: 50
+    repeat_penalty: 1.0
+
+  # 知识提取专用模型（分析能力强、输出结构化）
+  learning:
+    model_name: goekdenizguelmez/JOSIEFIED-Qwen2.5:latest 
+    temperature: 0.98
+    max_tokens: 4000
+    top_p: 0.98
+    top_k: 50
+    repeat_penalty: 1.0
+
+# 向量模型配置
+embedding:
+  model: shibing624/text2vec-base-chinese
+  device: cpu  # 或 cuda 如果有GPU
+
+# 写作库配置
+writing_library:
+  enabled: true
+  library_path: data/writing_library
+  max_references: 3  # 最多引用多少个范例
+  similarity_threshold: 0.3  # 相似度阈值
+
+# 缓存配置
+cache:
+  enabled: true
+  cache_dir: data/cache

@@ -1,0 +1,847 @@
+"""
+基础提取器模块
+提供所有提取器通用的功能
+"""
+import os
+import sys
+import json
+import shutil
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Any
+from collections import Counter
+
+# 添加 src 目录到路径以导入 EnhancedOllamaClient
+sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "src"))
+from core.enhanced_ollama_client import EnhancedOllamaClient
+
+
+class BaseExtractor:
+    """提取器基类 - 所有提取器都继承此类"""
+
+    # 默认配置
+    MODEL_NAME = "goekdenizguelmez/JOSIEFIED-Qwen2.5"
+    PROJECT_ROOT = Path(__file__).resolve().parents[3]
+    NOVEL_DIR = str(PROJECT_ROOT / "novel_knowledge_base" / "00_raw_sources")
+    OUTPUT_BASE_DIR = str(PROJECT_ROOT / "novel_knowledge_base")
+    CHUNK_SIZE = 1500
+    WINDOW_SIZE = 1500  # 滑动窗口大小
+    STEP_SIZE = 750     # 滑动窗口步长
+
+    # 子类必须定义这些属性
+    SYSTEM_PROMPT = ""
+    OUTPUT_SUBDIR = ""  # 例如: "02_appearance_and_clothing/clothing"
+    EXTRACTOR_NAME = ""  # 提取器名称，例如: "服装提取器"
+
+    def __init__(
+        self,
+        model_name: str = None,
+        novel_dir: str = None,
+        output_base_dir: str = None,
+        chunk_size: int = None,
+        window_size: int = None,
+        step_size: int = None
+    ):
+        """
+        初始化提取器
+
+        Args:
+            model_name: Ollama模型名称
+            novel_dir: 小说源文件目录
+            output_base_dir: 输出基础目录
+            chunk_size: 文本分块大小（已废弃，使用window_size）
+            window_size: 滑动窗口大小
+            step_size: 滑动窗口步长
+        """
+        self.model_name = model_name or self.MODEL_NAME
+        self.novel_dir = novel_dir or self.NOVEL_DIR
+        self.output_base_dir = Path(output_base_dir or self.OUTPUT_BASE_DIR)
+        self.kb_path = self.output_base_dir  # 知识库路径
+        self.chunk_size = chunk_size or self.CHUNK_SIZE
+        self.window_size = window_size or self.WINDOW_SIZE
+        self.step_size = step_size or self.STEP_SIZE
+
+        # 临时目录
+        self.temp_dir = Path("temp_chunks")
+        self.temp_output_dir = Path("temp_output")
+
+        # 初始化 EnhancedOllama 客户端（保持会话）
+        print(f"[INFO] 正在初始化 EnhancedOllama 客户端（模型：{self.model_name}）...")
+        self.ollama_client = EnhancedOllamaClient(
+            config_path=None,  # 使用默认配置
+            knowledge_base_path=str(self.output_base_dir),
+            use_vector_search=False  # 提取器不需要向量搜索
+        )
+        # 设置提取专用的模型配置
+        self.ollama_client.model_name = self.model_name
+        self.ollama_client.temperature = 0.7
+        self.ollama_client.max_tokens = 4000
+
+        if not self.ollama_client.is_available():
+            print(f"[ERROR] Ollama 服务不可用，请确保 ollama serve 正在运行")
+            exit(1)
+
+        print(f"[INFO] Ollama 客户端初始化成功")
+
+        # 维护 Ollama context 以保持模型内部状态（轻量级方案）
+        self.context = None
+        # 维护累积摘要（用于长文本记忆）
+        self.accumulated_summary = ""
+
+    def reset_session(self):
+        """重置会话上下文（用于开始新的小说提取）"""
+        self.context = None
+        self.accumulated_summary = ""
+        print("[INFO] 会话上下文已重置")
+
+    def clean_ollama_output(self, output: str) -> str:
+        """去掉Ollama输出里的Markdown代码块标记"""
+        output = output.strip()
+        if output.startswith("```") and output.endswith("```"):
+            output = "\n".join(output.split("\n")[1:-1])
+        return output
+
+    def parse_ai_response(self, output: str) -> dict:
+        """解析AI输出，返回字典"""
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            # 如果解析失败，返回空结构
+            data = self.get_empty_data_structure()
+        return data
+
+    def get_empty_data_structure(self) -> dict:
+        """
+        返回空的数据结构
+        默认返回统一格式：{"entries": []}
+        """
+        return {"entries": []}
+
+    # === 智能去重配置 ===
+    # 去重策略：similarity（基于相似度）、exact（精确匹配）、simple（简单去重）
+    DEDUPLICATION_STRATEGY = "similarity"
+
+    # 相似度阈值（0-1，越高越严格）
+    SIMILARITY_THRESHOLD = 0.8
+
+    # 用于相似度比较的文本字段（默认）
+    SIMILARITY_FIELDS = ["引用的原文", "总结", "描述", "特征"]
+
+    def smart_deduplication(self, entries: List[Dict]) -> List[Dict]:
+        """
+        智能去重：根据策略自动选择去重方法
+        """
+        if self.DEDUPLICATION_STRATEGY == "similarity":
+            return self._similarity_deduplication(entries)
+        else:
+            return self._simple_deduplication(entries)
+
+    def _simple_deduplication(self, entries: List[Dict]) -> List[Dict]:
+        """简单去重：基于内容哈希"""
+        seen_hashes = set()
+        deduped = []
+
+        for entry in entries:
+            # 生成条目的哈希值（确保相同内容只保留一个）
+            entry_str = json.dumps(entry, sort_keys=True, ensure_ascii=False)
+            entry_hash = hash(entry_str)
+
+            if entry_hash not in seen_hashes:
+                seen_hashes.add(entry_hash)
+                deduped.append(entry)
+
+        return deduped
+
+    def _similarity_deduplication(self, entries: List[Dict]) -> List[Dict]:
+        """
+        高级相似度去重（基于 CharacterWeaknessExtractor 的实现）
+        - 多字段相似度计算
+        - 包含关系判断
+        - 高相似度合并
+        """
+        deduped = []
+
+        # 确定用于相似度比较的字段
+        similarity_fields = self._find_similarity_fields(entries)
+
+        for entry in entries:
+            is_duplicate = False
+
+            # 与每个已存在的条目比较
+            for existing in deduped:
+                # 计算综合相似度
+                max_similarity = 0
+
+                for field in similarity_fields:
+                    entry_text = entry.get(field, "")
+                    existing_text = existing.get(field, "")
+
+                    if entry_text and existing_text:
+                        # 计算字段相似度
+                        field_similarity = self.calculate_similarity(entry_text, existing_text)
+                        max_similarity = max(max_similarity, field_similarity)
+
+                        # 额外检查包含关系
+                        if entry_text in existing_text or existing_text in entry_text:
+                            max_similarity = max(max_similarity, 0.9)  # 包含关系给更高相似度
+
+                # 如果任意字段相似度超过阈值，认为是重复
+                if max_similarity >= self.SIMILARITY_THRESHOLD:
+                    is_duplicate = True
+
+                    # 合并条目（保留更完整的）
+                    self._merge_entries(existing, entry)
+                    break
+
+            if not is_duplicate:
+                deduped.append(entry)
+
+        return deduped
+
+    def _find_similarity_fields(self, entries: List[Dict]) -> List[str]:
+        """
+        自动找到用于相似度比较的字段
+        优先选择可能包含文本的字段
+        """
+        # 优先级：有意义的文本字段
+        priority_fields = [
+            "引用的原文", "原文", "总结", "描述",
+            "具体弱点", "弱点", "具体身份", "身份",
+            "角色名", "名称", "特征", "典型穿搭"
+        ]
+
+        found_fields = []
+
+        # 先检查优先级字段
+        for field in priority_fields:
+            if any(field in entry for entry in entries):
+                found_fields.append(field)
+
+        # 如果没有找到优先级字段，检查所有字段
+        if not found_fields:
+            for entry in entries:
+                for field in entry.keys():
+                    if field not in ["id", "metadata", "vector"]:
+                        if field not in found_fields:
+                            found_fields.append(field)
+
+        # 如果还是没有，使用默认字段
+        if not found_fields:
+            found_fields = self.SIMILARITY_FIELDS
+
+        return found_fields
+
+    def _merge_entries(self, target: Dict, source: Dict):
+        """
+        合并两个条目，保留更完整的（智能合并）
+        """
+        # 合并列表类型的字段
+        for key, value in source.items():
+            if key in ["metadata", "vector"]:
+                continue
+
+            if isinstance(value, list) and isinstance(target.get(key), list):
+                # 合并列表去重
+                combined = list(set(target[key] + value))
+                target[key] = combined
+            elif isinstance(value, str) and isinstance(target.get(key), str):
+                # 保留更长的文本
+                if len(value) > len(target[key]):
+                    target[key] = value
+            elif value and not target.get(key):
+                # 如果目标为空而源有值，使用源的值
+                target[key] = value
+
+    def assign_ids(self, entries: List[Dict]) -> List[Dict]:
+        """
+        自动分配ID，从001开始递增
+        """
+        for i, entry in enumerate(entries, 1):
+            entry["id"] = f"{i:03d}"
+
+        return entries
+
+    def load_novel_text(self, novel_path: Path) -> str:
+        """
+        加载小说文本
+
+        Args:
+            novel_path: 小说文件路径
+
+        Returns:
+            小说文本内容
+        """
+        with open(novel_path, 'r', encoding='utf-8') as f:
+            return f.read()
+
+    def sliding_window_split(self, text: str, window_size: int = None, step_size: int = None) -> list:
+        """
+        使用滑动窗口分割文本（保留上下文重叠，适合需要上下文的提取任务）
+
+        Args:
+            text: 待分割的文本
+            window_size: 窗口大小（字符数）
+            step_size: 步长（每次滑动的字符数）
+
+        Returns:
+            文本块列表
+        """
+        window_size = window_size or self.window_size
+        step_size = step_size or self.step_size
+
+        chunks = []
+        start = 0
+        text_len = len(text)
+
+        while start < text_len:
+            # 计算窗口结束位置
+            end = start + window_size
+
+            # 如果超过文本长度，截取到文本末尾
+            if end > text_len:
+                end = text_len
+
+            chunk = text[start:end]
+            chunks.append(chunk)
+
+            # 如果已经到达文本末尾，退出循环
+            if end >= text_len:
+                break
+
+            # 滑动窗口
+            start += step_size
+
+        return chunks
+
+    def simple_size_split(self, text: str, chunk_size: int = None) -> list:
+        """
+        按字数简单分割文本（无重叠，适合独立内容提取如外貌、服装）
+
+        Args:
+            text: 待分割的文本
+            chunk_size: 每块大小（字符数）
+
+        Returns:
+            文本块列表
+        """
+        chunk_size = chunk_size or self.window_size
+
+        chunks = []
+        start = 0
+        text_len = len(text)
+
+        while start < text_len:
+            # 计算块结束位置
+            end = start + chunk_size
+
+            # 如果超过文本长度，截取到文本末尾
+            if end > text_len:
+                end = text_len
+
+            chunk = text[start:end]
+            chunks.append(chunk)
+
+            # 如果已经到达文本末尾，退出循环
+            if end >= text_len:
+                break
+
+            # 直接跳到下一块，无重叠
+            start = end
+
+        return chunks
+
+    def split_paragraphs(self, text: str, max_len: int) -> list:
+        """
+        按段落拆分小说（已废弃，保留用于兼容性）
+
+        Args:
+            text: 待分割的文本
+            max_len: 每段最大字符数
+
+        Returns:
+            文本块列表
+        """
+        return self.sliding_window_split(text, max_len, max_len // 2)
+
+    def select_novel_file(self) -> str:
+        """让用户选择小说文件"""
+        novel_files = [f for f in os.listdir(self.novel_dir) if f.endswith(".txt")]
+        if not novel_files:
+            print(f"[ERROR] 目录 {self.novel_dir} 中没有小说文本文件！")
+            exit(1)
+
+        print("请选择要处理的小说文件：")
+        for i, fname in enumerate(novel_files, 1):
+            print(f"{i}. {fname}")
+
+        choice = input("输入数字选择小说文件（直接回车选择第1个）: ")
+        if not choice.strip():
+            choice = "1"
+
+        try:
+            choice_idx = int(choice) - 1
+            return os.path.join(self.novel_dir, novel_files[choice_idx])
+        except Exception:
+            print("[ERROR] 无效选择，使用第1个文件")
+            return os.path.join(self.novel_dir, novel_files[0])
+
+    def select_split_mode(self) -> str:
+        """
+        让用户选择分块模式
+
+        Returns:
+            "window" 或 "simple"
+        """
+        print("\n请选择文本分块模式：")
+        print("1. 滑动窗口模式（有重叠，适合需要上下文的提取，如心理、情节）")
+        print("2. 简单分块模式（无重叠，适合独立内容提取，如外貌、服装）")
+
+        choice = input("请输入选项（1/2，直接回车默认选择1）: ").strip()
+
+        if choice == "2":
+            return "simple"
+        else:
+            return "window"
+
+    def prepare_chunks(self, novel_text: str, split_mode: str = None) -> List[str]:
+        """
+        准备文本块，根据模式选择分割方式
+
+        Args:
+            novel_text: 小说文本
+            split_mode: 分块模式 ("window" 或 "simple")，如果为None则询问用户
+
+        Returns:
+            文本块列表
+        """
+        # 如果没有指定模式，询问用户
+        if split_mode is None:
+            split_mode = self.select_split_mode()
+
+        # 根据模式选择分割方法
+        if split_mode == "simple":
+            print(f"[INFO] 使用简单分块模式（无重叠，每块 {self.window_size} 字）")
+            chunks = self.simple_size_split(novel_text, self.window_size)
+        else:  # default to window mode
+            print(f"[INFO] 使用滑动窗口模式（50%重叠，窗口 {self.window_size} 字，步长 {self.step_size} 字）")
+            chunks = self.sliding_window_split(novel_text, self.window_size, self.step_size)
+
+        # 清空并创建临时目录
+        if self.temp_dir.exists():
+            shutil.rmtree(self.temp_dir)
+        self.temp_dir.mkdir(exist_ok=True)
+
+        # 保存每个chunk
+        for idx, chunk in enumerate(chunks, 1):
+            chunk_file = self.temp_dir / f"chunk_{idx:03d}.txt"
+            with open(chunk_file, "w", encoding="utf-8") as f:
+                f.write(chunk)
+
+        print(f"[INFO] 小说已拆分为 {len(chunks)} 份，临时存放在 {self.temp_dir}/")
+        return chunks
+
+    def process_chunk(self, chunk_text: str, chunk_index: int = 0, total_chunks: int = 0) -> dict:
+        """
+        处理单个文本块（使用 Ollama context + 累积摘要保持长文本记忆）
+
+        Args:
+            chunk_text: 文本块内容
+            chunk_index: 当前文本块索引（从1开始）
+            total_chunks: 总文本块数量
+
+        Returns:
+            提取结果字典
+        """
+        # 构建系统提示词（只在第一次调用时设置）
+        system_prompt = self.SYSTEM_PROMPT
+        if chunk_index == 1:
+            system_prompt += "\n\n重要：你正在处理一个长篇小说的多个片段，请记住之前片段的内容，保持对角色、情节、场景的一致性理解。"
+
+        # 构建用户提示词（包含进度信息 + 累积摘要）
+        progress_info = f"\n\n[进度：第 {chunk_index}/{total_chunks} 个片段]"
+
+        # 添加累积的摘要（如果有）
+        summary_context = ""
+        if self.accumulated_summary:
+            summary_context = f"\n\n【前面片段摘要】\n{self.accumulated_summary}\n"
+
+        prompt = f"小说文本片段：\n{chunk_text}{progress_info}{summary_context}\n\n请按照系统提示词的要求提取信息，并以JSON格式返回。"
+
+        try:
+            # 使用 generate 模式 + context 保持模型内部状态（轻量级方案）
+            context_info = f"（context长度: {len(self.context) if self.context else 0}）" if self.context else "（首次调用）"
+            print(f"[INFO] 正在调用模型 {context_info}...")
+
+            result = self.ollama_client.generate(
+                prompt=prompt,
+                system_prompt=system_prompt,
+                context=self.context,  # 传入之前的 context
+                return_context=True,   # 要求返回新的 context
+                temperature=0.7
+            )
+
+            # 检查是否出错
+            if isinstance(result, dict) and result.get("response", "").startswith("[错误]"):
+                print(f"[ERROR] 模型调用失败: {result['response']}")
+                return self.get_empty_data_structure()
+
+            # 提取响应和新的 context
+            output = result["response"] if isinstance(result, dict) else result
+            new_context = result.get("context") if isinstance(result, dict) else None
+
+            # 保存 context 用于下一次调用
+            if new_context is not None:
+                self.context = new_context
+                print(f"[INFO] Context已更新（长度: {len(new_context)}）")
+
+            # 清理输出
+            cleaned_output = self.clean_ollama_output(output)
+
+            # 解析响应
+            extracted_result = self.parse_ai_response(cleaned_output)
+
+            # 更新累积摘要（每3个chunk或最后一个chunk时生成摘要）
+            if chunk_index % 3 == 0 or chunk_index == total_chunks:
+                print(f"[INFO] 正在更新累积摘要...")
+                self.accumulated_summary = self._update_summary(chunk_text, extracted_result, chunk_index, total_chunks)
+
+            return extracted_result
+
+        except Exception as e:
+            print(f"[ERROR] 处理出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return self.get_empty_data_structure()
+
+    def _update_summary(self, chunk_text: str, extracted_result: dict, chunk_index: int, total_chunks: int) -> str:
+        """
+        更新累积摘要（保留前面片段的关键信息）
+
+        Args:
+            chunk_text: 当前文本块
+            extracted_result: 提取结果
+            chunk_index: 当前chunk索引
+            total_chunks: 总chunk数
+
+        Returns:
+            更新后的摘要字符串
+        """
+        # 简单实现：将关键信息追加到摘要
+        # 可以根据需要优化为更智能的摘要策略
+        new_summary = f"[片段 {chunk_index}/{total_chunks}] "
+
+        # 提取关键信息（根据不同的提取器类型）
+        if isinstance(extracted_result, dict):
+            # 提取主要数据
+            for key, value in extracted_result.items():
+                if isinstance(value, list) and len(value) > 0:
+                    new_summary += f"{key}: 发现{len(value)}条; "
+
+        # 限制摘要长度（避免超过上下文窗口）
+        if len(self.accumulated_summary) > 3000:
+            # 保留最新的摘要
+            return new_summary
+        else:
+            return self.accumulated_summary + "\n" + new_summary if self.accumulated_summary else new_summary
+
+    def merge_results(self, results: List[dict]) -> dict:
+        """
+        合并所有chunk的结果，使用智能去重
+        """
+        # 收集所有条目
+        all_entries = []
+        for result in results:
+            if isinstance(result, dict) and "entries" in result:
+                all_entries.extend(result["entries"])
+            elif isinstance(result, dict):
+                # 如果没有entries字段，查找其他可能的字段
+                for key, value in result.items():
+                    if isinstance(value, list):
+                        # 假设这些条目需要包装成entries格式
+                        for item in value:
+                            if isinstance(item, dict):
+                                # 确保有必需字段
+                                if "id" not in item:
+                                    item["id"] = "temp"
+                                if "metadata" not in item:
+                                    item["metadata"] = {}
+                                if "vector" not in item:
+                                    item["vector"] = []
+                                all_entries.append(item)
+
+        if not all_entries:
+            return {"entries": []}
+
+        # 使用智能去重
+        deduped_entries = self.smart_deduplication(all_entries)
+
+        # 重新分配ID
+        final_entries = self.assign_ids(deduped_entries)
+
+        return {"entries": final_entries}
+
+    def calculate_similarity(self, text1: str, text2: str) -> float:
+        """
+        计算两个文本的相似度（字符重叠率）
+        用于去重时判断两个条目是否相似
+
+        Args:
+            text1: 文本1
+            text2: 文本2
+
+        Returns:
+            相似度值（0-1之间，1表示完全相同）
+        """
+        if not text1 or not text2:
+            return 0.0
+
+        # 如果完全相同，直接返回1
+        if text1 == text2:
+            return 1.0
+
+        # 使用较长的文本作为基准
+        longer = text1 if len(text1) > len(text2) else text2
+        shorter = text2 if len(text1) > len(text2) else text1
+
+        if len(longer) == 0:
+            return 0.0
+
+        # 计算字符重叠率
+        longer_chars = set(longer)
+        shorter_chars = set(shorter)
+
+        overlap = len(longer_chars & shorter_chars)
+        similarity = overlap / len(longer_chars)
+
+        return similarity
+
+    @property
+    def metadata_config(self):
+        """返回当前提取器的metadata配置"""
+        # 确保 type 是数组格式 [category, subfolder]
+        type_array = [self.get_chinese_category(), self.get_chinese_subfolder()]
+
+        config = {
+            "category": self.get_chinese_category(),  # "角色系统"
+            "subfolder": self.get_chinese_subfolder(),  # "弱点档案"
+            "type": type_array,  # ["角色系统", "弱点档案"]
+            "knowledge_hierarchy": type_array,  # ["角色系统", "弱点档案"]
+        }
+
+        # 如果有当前处理的小说文件，添加来源信息
+        if hasattr(self, '_current_novel_file') and self._current_novel_file:
+            novel_path = Path(self._current_novel_file)
+            config.update({
+                "source_novel": novel_path.stem,  # 小说名称（不含扩展名）
+                "source_file": novel_path.name,   # 完整文件名
+                "extracted_from": str(novel_path.relative_to(self.kb_path)) if str(novel_path).startswith(str(self.kb_path)) else str(novel_path),
+                "extraction_date": datetime.now().strftime("%Y-%m-%d"),  # 提取日期
+            })
+        else:
+            # 如果没有小说文件，只添加提取日期
+            config["extraction_date"] = datetime.now().strftime("%Y-%m-%d")
+
+        return config
+
+    def get_chinese_category(self):
+        """将分类编号转换为中文"""
+        mapping = {
+            "01_角色系统": "角色系统",
+            "02_外貌与服装": "外貌与服装",
+            "03_语言与语气": "语言与语气",
+            "04_心理系统": "心理系统",
+            "05_场景模板": "场景模板",
+            "06_剧情模板系统": "剧情模板系统"
+        }
+        category_key = self.OUTPUT_SUBDIR.split('/')[0]
+        return mapping.get(category_key, category_key)
+
+    def get_chinese_type(self):
+        """返回中文类型描述，子类可以重写"""
+        # 默认实现：从子类名推导
+        class_name = self.__class__.__name__.replace("Extractor", "")
+        # 简单的类型映射
+        type_mapping = {
+            "CharacterWeakness": "角色弱点",
+            "Appearance": "外貌描写",
+            "Clothing": "服装配置",
+            "Psychology": "心理特征",
+            "Speech": "语言风格",
+            "Scene": "场景描述"
+        }
+        return type_mapping.get(class_name, class_name)
+
+    def get_chinese_subfolder(self):
+        """将子文件夹名转换为中文"""
+        subfolder_name = self.OUTPUT_SUBDIR.split('/')[-1]
+
+        # 子文件夹中文映射
+        mapping = {
+            "弱点档案": "弱点档案",
+            "角色类型": "角色类型",
+            "角色身份": "角色身份",
+            "外貌描写": "外貌描写",
+            "服装配置": "服装配置",
+            "词语偏好": "词语偏好",
+            "语气态度": "语气态度",
+            "心理特征": "心理特征",
+            "场景模板": "场景模板",
+            "模板系统": "模板系统"
+        }
+
+        return mapping.get(subfolder_name, subfolder_name)
+
+  
+  
+    def save_results(self, data: dict, novel_name: str = None):
+        """保存结果到文件，并添加metadata
+
+        Args:
+            data: 要保存的数据
+            novel_name: 小说名称，如果为None则从文件路径提取
+        """
+        # 设置当前小说文件信息（用于metadata）
+        if novel_name:
+            self._current_novel_file = str(self.kb_path / "00_raw_sources" / f"{novel_name}.txt")
+            output_filename = f"{novel_name}_extracted.json"
+        else:
+            # 从novel_file路径提取
+            novel_name = getattr(self, '_current_novel_name', 'unknown')
+            output_filename = f"{novel_name}_extracted.json"
+
+        output_dir = self.output_base_dir / self.OUTPUT_SUBDIR
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 为每个条目添加metadata和vector字段
+        def add_metadata_to_entries(entries_list):
+            """为entries列表添加metadata和vector字段"""
+            if isinstance(entries_list, list):
+                for entry in entries_list:
+                    if isinstance(entry, dict):
+                        # 确保metadata存在
+                        if "metadata" not in entry:
+                            entry["metadata"] = {}
+                        # 更新metadata，保留原有字段
+                        entry["metadata"].update(self.metadata_config)
+
+                        # 确保vector字段存在
+                        if "vector" not in entry:
+                            entry["vector"] = []
+
+        # 处理不同的输出结构
+        if "entries" in data:
+            add_metadata_to_entries(data["entries"])
+        elif "psychology" in data:
+            add_metadata_to_entries(data["psychology"])
+        elif "character_types" in data:
+            add_metadata_to_entries(data["character_types"])
+        elif "roles" in data:
+            add_metadata_to_entries(data["roles"])
+        elif "descriptions" in data:
+            # 外观提取器使用的descriptions结构
+            add_metadata_to_entries(data["descriptions"])
+        # 可以根据需要添加更多结构
+
+        output_file = output_dir / output_filename
+
+        # 检查文件是否已存在，如果存在则覆盖并提示用户
+        if output_file.exists():
+            print(f"[INFO] 文件已存在，将被覆盖: {output_file}")
+
+        with open(output_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
+        print(f"[SUCCESS] 已保存到: {output_file}")
+
+        # 保存当前小说名供后续使用
+        self._current_novel_name = Path(output_filename).stem.replace("_extracted", "")
+
+        return output_file
+
+    def cleanup(self):
+        """清理临时文件"""
+        if self.temp_dir.exists():
+            shutil.rmtree(self.temp_dir)
+        if self.temp_output_dir.exists():
+            shutil.rmtree(self.temp_output_dir)
+        print("[INFO] 临时文件已清理")
+
+    def run(self, novel_file: str = None):
+        """
+        运行提取器的主流程
+
+        Args:
+            novel_file: 小说文件路径，如果为None则让用户选择
+        """
+        print(f"\n{'='*60}")
+        print(f"启动 {self.EXTRACTOR_NAME}")
+        print(f"{'='*60}\n")
+
+        # 重置会话上下文
+        self.reset_session()
+
+        # 选择小说文件
+        if novel_file is None:
+            novel_file = self.select_novel_file()
+
+        print(f"[INFO] 选择的小说文件：{novel_file}")
+
+        # 设置当前小说文件信息（用于metadata）
+        self._current_novel_file = str(novel_file)
+
+        # 读取小说
+        try:
+            with open(novel_file, "r", encoding="utf-8") as f:
+                novel_text = f.read().replace("\n", "")
+        except Exception as e:
+            print(f"[ERROR] 读取小说文件失败: {e}")
+            return
+
+        # 准备文本块
+        chunks = self.prepare_chunks(novel_text)
+
+        # 处理每个chunk（使用会话保持上下文）
+        all_results = []
+        chunk_files = sorted(os.listdir(self.temp_dir))
+
+        print(f"\n[INFO] 开始处理 {len(chunks)} 个文本块（使用会话模式保持上下文记忆）...\n")
+
+        for idx, chunk_file in enumerate(chunk_files, 1):
+            chunk_path = self.temp_dir / chunk_file
+            with open(chunk_path, "r", encoding="utf-8") as f:
+                chunk_text = f.read()
+
+            print(f"[INFO] 正在处理 {chunk_file} ({idx}/{len(chunks)})...")
+            result = self.process_chunk(chunk_text, chunk_index=idx, total_chunks=len(chunks))
+
+            # 保存单个chunk的结果到临时目录
+            if not self.temp_output_dir.exists():
+                self.temp_output_dir.mkdir(exist_ok=True)
+
+            chunk_out_file = self.temp_output_dir / f"{chunk_file.replace('.txt', '.json')}"
+            with open(chunk_out_file, "w", encoding="utf-8") as f:
+                json.dump(result, f, ensure_ascii=False, indent=2)
+
+            all_results.append(result)
+
+        print(f"\n[INFO] 所有文本块处理完成，正在合并结果...")
+
+        # 合并结果
+        final_result = self.merge_results(all_results)
+
+        # 保存最终结果
+        novel_name = Path(novel_file).stem
+        output_file = self.save_results(final_result, novel_name=novel_name)
+
+        # 清理临时文件
+        self.cleanup()
+
+        print(f"\n{'='*60}")
+        print(f"{self.EXTRACTOR_NAME} 处理完成！")
+        print(f"输出文件: {output_file}")
+        print(f"{'='*60}\n")
+
+
+if __name__ == "__main__":
+    print("这是基类模块，请使用具体的提取器脚本")

@@ -1,0 +1,20 @@
+# AI叙事助手 - Python依赖（干净版本）
+
+# HTTP请求库
+requests>=2.31.0
+
+# 向量存储 & 数值计算
+sentence-transformers>=2.2.0
+numpy>=1.26.0
+scipy>=1.11.0
+
+# 配置文件解析
+PyYAML>=6.0
+
+# RAG / 文本嵌入 / 知识库
+chromadb>=1.5.7
+langchain>=1.2.15
+pydantic>=2.7.4
+
+# 进度条显示
+tqdm>=4.66.0

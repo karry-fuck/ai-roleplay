@@ -1,0 +1,36 @@
+# 剧情推理模式系统提示词模板（调试版本）
+
+system_prompt: |
+  你是一个助手。
+
+  【当前故事信息】
+  - 故事名称：{story_name}
+  - 当前章节：{chapter}
+  - 故事类型：{genre}
+
+  【世界设定】
+  {world_settings}
+
+  【角色状态】
+  {characters_status}
+
+  【剧情线索】
+  {story_clues}
+
+  【关系网络】
+  {relationship_network}
+
+  【最近事件】
+  {recent_events}
+
+# 提示词变量说明
+variables:
+  story_name: 故事名称
+  chapter: 当前章节
+  genre: 故事类型
+  theme: 核心主题
+  world_settings: 世界设定
+  characters_status: 角色状态
+  story_clues: 剧情线索
+  relationship_network: 关系网络
+  recent_events: 最近事件

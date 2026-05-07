@@ -1,0 +1,14 @@
+# 角色扮演模式 - 用户消息模板
+
+# 每次用户输入时的消息格式
+user_message_template: |
+  {conversation_context}
+
+  你说: {user_input}
+
+  {character_name}的回应:
+
+variables:
+  conversation_context: 对话上下文
+  user_input: 用户输入
+  character_name: 角色名称
